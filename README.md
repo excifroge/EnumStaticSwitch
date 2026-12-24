@@ -75,8 +75,8 @@ Nodes with the same Parameter Name in the same material graph share one dropdown
 * **Everyone editing these materials needs the plugin installed.** Opening a material in a project without the plugin removes this node and its connections. Do not save the material in that state, or the loss will be permanent.
 * Enabling **Show Inactive** in a Material Instance reveals checkboxes with `__EnumSwitchBit` in their names. The plugin controls them automatically; you do not need to edit them.
 * Using the engine's experimental new material translator requires Unreal Engine 5.9 or later.
-* Selections in Material Function Instances do not carry over when the parameter is renamed.
-* Substrate, Material Layers, and platforms other than Windows have not been tested.
+* Substrate and Material Layers are supported. With Material Layers, each layer has its own dropdown. Material Layers cannot output Substrate materials; this is a limit of the engine itself.
+* Platforms other than Windows have not been tested.
 
 ## License
 

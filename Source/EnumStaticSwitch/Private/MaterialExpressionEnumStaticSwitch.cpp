@@ -72,6 +72,16 @@ bool UMaterialExpressionEnumStaticSwitchBit::GetParameterValue(FMaterialParamete
 
 	Super::GetParameterValue(OutMeta);
 	OutMeta.Value = EnumStaticSwitch::GetBit(Owner->DefaultIndex, BitIndex);
+	// The Layer Parameters panel shows a heading for every group, even if all of its parameters are hidden, so share the group
+	// of the dropdown. Without a group of its own the engine puts the dropdown of a layer or blend under this default name.
+	// Global parameters have other default names and must not use this one: the engine tells groups apart by name only, and one
+	// global parameter moves the whole group, with the parameters of all layers, to the details.
+	OutMeta.Group = Owner->Group;
+	UMaterialFunction* OuterFunction = GetTypedOuter<UMaterialFunction>(); // The member "Function" is not always filled in
+	if (OutMeta.Group.IsNone() && OuterFunction && OuterFunction->GetMaterialFunctionUsage() != EMaterialFunctionUsage::Default)
+	{
+		OutMeta.Group = TEXT("Scalar Parameter Values");
+	}
 	return true;
 }
 
@@ -555,31 +565,39 @@ int32 UMaterialExpressionEnumStaticSwitch::ResolveIndex(FMaterialCompiler* Compi
 }
 
 #if ENUM_STATIC_SWITCH_NEW_TRANSLATOR
-int32 UMaterialExpressionEnumStaticSwitch::ResolveIndexMIR(MIR::FEmitter& Emitter) const
+/**
+ * The material layer or blend that is being translated. The engine has no function plugins could ask, but a parameter value
+ * knows where it belongs. This one is never used, so it does not reach the shader.
+ */
+static FMaterialParameterInfo FindCurrentLayer(MIR::FEmitter& Emitter, FName ParameterName)
 {
+	FMaterialParameterInfo Info(ParameterName);
+	const MIR::FValueRef Probe = Emitter.NamedPrimitiveUniform(ParameterName, Emitter.ConstantFloat(0.0f));
+	if (const MIR::FPrimitiveUniform* Uniform = Probe.IsValid() ? Probe->As<MIR::FPrimitiveUniform>() : nullptr)
+	{
+		Info.Association = Uniform->Association;
+		Info.Index = Uniform->LayerIndex;
+	}
+	return Info;
+}
+
+int32 UMaterialExpressionEnumStaticSwitch::ResolveIndexMIR(MIR::FEmitter& Emitter, bool bInGraph) const
+{
+	const FStaticParameterSet* StaticParameters = Emitter.GetStaticParameterSet();
+	FMaterialParameterInfo Info(ParameterName);
+	if (bInGraph && StaticParameters && StaticParameters->StaticSwitchParameters.ContainsByPredicate(
+		[](const FStaticSwitchParameter& It) { return It.ParameterInfo.Association != EMaterialParameterAssociation::GlobalParameter; }))
+	{
+		Info = FindCurrentLayer(Emitter, ParameterName);
+	}
+
 	int32 Index = 0;
 	for (int32 BitIndex = 0; BitIndex < EnumStaticSwitch::NumBits; ++BitIndex)
 	{
-		const FName BitName = EnumStaticSwitch::MakeBitName(ParameterName, BitIndex);
-		bool bValue = EnumStaticSwitch::GetBit(DefaultIndex, BitIndex);
-		if (const FStaticParameterSet* StaticParameters = Emitter.GetStaticParameterSet())
-		{
-			for (const FStaticSwitchParameter& Parameter : StaticParameters->StaticSwitchParameters)
-			{
-				if (Parameter.ParameterInfo.Name != BitName)
-				{
-					continue;
-				}
-				if (Parameter.ParameterInfo.Association != EMaterialParameterAssociation::GlobalParameter)
-				{
-					// The engine does not tell plugins which layer is being translated.
-					Emitter.Error(FString::Printf(TEXT("%s: enum static switches in material layers need the classic material translator"), *ParameterName.ToString()));
-					return INDEX_NONE;
-				}
-				bValue = Parameter.Value;
-				break;
-			}
-		}
+		Info.Name = EnumStaticSwitch::MakeBitName(ParameterName, BitIndex);
+		const FStaticSwitchParameter* Parameter = StaticParameters ? StaticParameters->StaticSwitchParameters.FindByPredicate(
+			[&Info](const FStaticSwitchParameter& It) { return It.ParameterInfo == Info; }) : nullptr;
+		const bool bValue = Parameter ? Parameter->Value : EnumStaticSwitch::GetBit(DefaultIndex, BitIndex);
 		Index |= bValue ? (1 << BitIndex) : 0;
 	}
 	return Options.IsValidIndex(Index) ? Index : DefaultIndex;
@@ -636,7 +654,7 @@ void UMaterialExpressionEnumStaticSwitch::Build(MIR::FEmitter& Emitter)
 		Emitter.Error(FString::Printf(TEXT("'%s' is also the name of a scalar parameter. Rename one of them."), *ParameterName.ToString()));
 		return;
 	}
-	const int32 Index = ResolveIndexMIR(Emitter);
+	const int32 Index = ResolveIndexMIR(Emitter, true);
 	if (!Options.IsValidIndex(Index))
 	{
 		return;
@@ -772,7 +790,8 @@ FSubstrateOperator* UMaterialExpressionEnumStaticSwitch::SubstrateGenerateMateri
 #if ENUM_STATIC_SWITCH_NEW_TRANSLATOR
 	else if (MIR::FEmitter* Emitter = SubstrateTranslatorData.GetCompilerNew())
 	{
-		Index = ResolveIndexMIR(*Emitter);
+		// Runs before the graph is translated, when nothing can be emitted yet. Material layers cannot output Substrate data.
+		Index = ResolveIndexMIR(*Emitter, false);
 	}
 #endif
 

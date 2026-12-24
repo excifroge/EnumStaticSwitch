@@ -7,6 +7,8 @@
 #include "MaterialEditor/DEditorScalarParameterValue.h"
 #include "MaterialEditor/DEditorStaticSwitchParameterValue.h"
 #include "MaterialEditor/MaterialEditorInstanceConstant.h"
+#include "Materials/MaterialFunction.h"
+#include "Materials/MaterialFunctionInstance.h"
 #include "Materials/MaterialInstance.h"
 #include "Materials/MaterialParameters.h"
 #include "StaticParameterSet.h"
@@ -134,12 +136,64 @@ namespace EnumStaticSwitch
 		return false;
 	}
 
+	static bool ContainsBits(const TArray<FStaticSwitchParameter>& Parameters)
+	{
+		return Parameters.ContainsByPredicate([](const FStaticSwitchParameter& Parameter)
+		{
+			FName SwitchName;
+			int32 BitIndex = 0;
+			return ParseBitName(Parameter.ParameterInfo.Name, SwitchName, BitIndex);
+		});
+	}
+
+	/** The switch nodes and all static bool parameters of a function and of the functions called inside it. */
+	static void GetFunctionParameters(UMaterialFunction& BaseFunction, TMap<FMaterialParameterInfo, FGuid>& Dropdowns, TMap<FMaterialParameterInfo, FGuid>& Switches)
+	{
+		TArray<UMaterialFunctionInterface*> Functions;
+		BaseFunction.GetDependentFunctions(Functions);
+		Functions.AddUnique(&BaseFunction);
+		for (UMaterialFunctionInterface* Function : Functions)
+		{
+			for (UMaterialExpression* Expression : Function->GetExpressions())
+			{
+				FMaterialParameterMetadata Meta;
+				if (!Expression || !Expression->GetParameterValue(Meta))
+				{
+					continue;
+				}
+				if (Expression->IsA<UMaterialExpressionEnumStaticSwitch>())
+				{
+					Dropdowns.Add(FMaterialParameterInfo(Expression->GetParameterName()), Expression->GetParameterExpressionId());
+				}
+				else if (Meta.Value.Type == EMaterialParameterType::StaticSwitch)
+				{
+					Switches.Add(FMaterialParameterInfo(Expression->GetParameterName()), Expression->GetParameterExpressionId());
+				}
+			}
+		}
+	}
+
+	bool UsesEnumStaticSwitch(UMaterialFunctionInstance& Instance)
+	{
+		if (ContainsBits(Instance.StaticSwitchParameterValues))
+		{
+			return true;
+		}
+		// A script or a node that replaced a scalar parameter leaves a dropdown value without bits.
+		UMaterialFunction* BaseFunction = Instance.ScalarParameterValues.IsEmpty() ? nullptr : Instance.GetBaseFunction();
+		if (!BaseFunction)
+		{
+			return false;
+		}
+		TMap<FMaterialParameterInfo, FGuid> Dropdowns;
+		TMap<FMaterialParameterInfo, FGuid> Switches;
+		GetFunctionParameters(*BaseFunction, Dropdowns, Switches);
+		return !Dropdowns.IsEmpty();
+	}
+
 	bool UsesEnumStaticSwitch(const UMaterialInstance& Instance)
 	{
-		FName SwitchName;
-		int32 BitIndex = 0;
-		if (Instance.GetStaticParameters().StaticSwitchParameters.ContainsByPredicate(
-			[&](const FStaticSwitchParameter& Value) { return ParseBitName(Value.ParameterInfo.Name, SwitchName, BitIndex); }))
+		if (ContainsBits(Instance.GetStaticParameters().StaticSwitchParameters))
 		{
 			return true;
 		}
@@ -151,21 +205,21 @@ namespace EnumStaticSwitch
 		TArray<FMaterialParameterInfo> Infos;
 		TArray<FGuid> Guids;
 		Instance.GetAllParameterInfoOfType(EMaterialParameterType::StaticSwitch, Infos, Guids);
-		return Infos.ContainsByPredicate([&](const FMaterialParameterInfo& Info) { return ParseBitName(Info.Name, SwitchName, BitIndex); });
+		return Infos.ContainsByPredicate([](const FMaterialParameterInfo& Info)
+		{
+			FName SwitchName;
+			int32 BitIndex = 0;
+			return ParseBitName(Info.Name, SwitchName, BitIndex);
+		});
 	}
 
-	bool SyncInstance(UMaterialInstance& Instance, ETruth Truth)
+	/**
+	 * Brings the stored dropdown values and bits of one instance in step. Dropdowns and Switches hold the scalar parameters
+	 * of the switch nodes and all static bool parameters the parent has.
+	 */
+	static bool SyncOverrides(TArray<FScalarParameterValue>& Values, TArray<FStaticSwitchParameter>& Bits,
+		const TMap<FMaterialParameterInfo, FGuid>& Dropdowns, const TMap<FMaterialParameterInfo, FGuid>& Switches, ETruth Truth)
 	{
-		if (!Instance.Parent || !UsesEnumStaticSwitch(Instance))
-		{
-			return false;
-		}
-
-		const TMap<FMaterialParameterInfo, FGuid> Switches = GetParameterGuids(Instance, EMaterialParameterType::StaticSwitch);
-		const TMap<FMaterialParameterInfo, FGuid> Dropdowns = GetDropdowns(Instance);
-		FStaticParameterSet Parameters = Instance.GetStaticParameters();
-		TArray<FStaticSwitchParameter>& Bits = Parameters.StaticSwitchParameters;
-		TArray<FScalarParameterValue>& Values = Instance.ScalarParameterValues;
 		bool bChanged = false;
 
 		auto IsBit = [](const FMaterialParameterInfo& Info)
@@ -277,11 +331,38 @@ namespace EnumStaticSwitch
 			}
 		}
 		bChanged |= Bits.RemoveAll([&Leftovers](const FStaticSwitchParameter& Bit) { return Leftovers.Contains(Bit.ParameterInfo); }) > 0;
-
-		if (bChanged)
-		{
-			Instance.UpdateStaticPermutation(Parameters);
-		}
 		return bChanged;
+	}
+
+	bool SyncInstance(UMaterialInstance& Instance, ETruth Truth)
+	{
+		if (!Instance.Parent || !UsesEnumStaticSwitch(Instance))
+		{
+			return false;
+		}
+
+		const TMap<FMaterialParameterInfo, FGuid> Switches = GetParameterGuids(Instance, EMaterialParameterType::StaticSwitch);
+		FStaticParameterSet Parameters = Instance.GetStaticParameters();
+		if (!SyncOverrides(Instance.ScalarParameterValues, Parameters.StaticSwitchParameters, GetDropdowns(Instance), Switches, Truth))
+		{
+			return false;
+		}
+		Instance.UpdateStaticPermutation(Parameters);
+		return true;
+	}
+
+	bool SyncFunctionInstance(UMaterialFunctionInstance& Instance)
+	{
+		UMaterialFunction* BaseFunction = Instance.GetBaseFunction();
+		if (!BaseFunction || (Instance.ScalarParameterValues.IsEmpty() && Instance.StaticSwitchParameterValues.IsEmpty()))
+		{
+			return false;
+		}
+
+		// A function instance also stores values for the functions called inside its function.
+		TMap<FMaterialParameterInfo, FGuid> Dropdowns;
+		TMap<FMaterialParameterInfo, FGuid> Switches;
+		GetFunctionParameters(*BaseFunction, Dropdowns, Switches);
+		return !Dropdowns.IsEmpty() && SyncOverrides(Instance.ScalarParameterValues, Instance.StaticSwitchParameterValues, Dropdowns, Switches, ETruth::Bits);
 	}
 }

@@ -75,8 +75,8 @@
 * **所有编辑这些材质的人都需要安装插件。** 在没有安装插件的工程里打开材质时，这个节点和它的连线会丢失。这时请不要保存材质，否则无法恢复。
 * 在材质实例里打开 **Show Inactive** 时，会看到名字里带 `__EnumSwitchBit` 的勾选框。它们由插件自动控制，不需要手动修改。
 * 使用引擎的实验性新材质翻译器时，需要 Unreal Engine 5.9 或更新的版本。
-* 材质函数实例 (Material Function Instance) 里的选择不会跟随参数改名。
-* 尚未在 Substrate、Material Layers 以及 Windows 以外的平台上测试。
+* 支持 Substrate 和 Material Layers。使用 Material Layers 时，每一层都有自己的下拉框。Material Layers 不能输出 Substrate 材质，这是引擎本身的限制。
+* 尚未在 Windows 以外的平台上测试。
 
 ## 许可证
 

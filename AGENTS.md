@@ -49,6 +49,7 @@ UMaterialExpressionEnumStaticSwitch            the visible node
 FEnumStaticSwitchEditorModule                  listens to editor events
   EnumStaticSwitch::SyncEditorParameters       copies dropdown -> bits inside an open instance editor
   EnumStaticSwitch::SyncInstance               makes both halves of a material instance agree
+  EnumStaticSwitch::SyncFunctionInstance       the same for the instances of functions, layers and blends
 ```
 
 Why four separate hidden expressions: the engine collects one parameter per expression, so a node cannot register
@@ -79,10 +80,16 @@ and scripts edit instances without any editor window.
 
 If a scalar override exists, its value is used in both modes.
 
+`SyncFunctionInstance` always works like `ETruth::Bits`. The reason is the editor of function, layer and blend instances: it edits a
+temporary material instance and replaces it after every change (`RebuildMaterialInstanceEditor`). It carries the values over by
+`ExpressionGUID`, which the engine only fills in for its own scalar parameter node. The bits arrive, the scalar does not, so
+`OnObjectPropertyChanged` uses `ETruth::Bits` for these temporary instances (`bIsFunctionPreviewMaterial`), and the deferred pass writes the
+missing value and guid into the function instance. Do not "simplify" this to `ETruth::Dropdown`: the selection would be lost as soon as it is made.
+
 `SyncInstance` recognises a dropdown by its metadata: `ScalarEnumeration` points to a `UMaterialExpressionEnumStaticSwitch`. The names
 alone are only used as a quick filter (`UsesEnumStaticSwitch`), because users can give any parameter a name that ends in the bit suffix.
 `SyncInstance` changes the instance in memory and recompiles it, but does not mark the package dirty. `SyncLoadedInstances` does,
-`OnAssetLoaded` does not: loading an asset should not ask the user to save it.
+`OnAssetLoaded` does not: loading an asset should not ask the user to save it. (Function instances are the exception, see section 10.)
 
 ## 4. Contracts: names and data that saved files depend on
 
@@ -149,10 +156,13 @@ A change of a material or function repairs the nodes at once and synchronises th
 Saving a material or function repairs the nodes once more, for scripts that change a material without a notification.
 `bSyncing` prevents the plugin from reacting to its own edits.
 
-**`EnumStaticSwitchSync.cpp`** contains the two sync functions and `FollowRename`, which moves an override to the new
+**`EnumStaticSwitchSync.cpp`** contains the sync functions and `FollowRename`, which moves an override to the new
 parameter name by comparing expression GUIDs. It does so only if no parameter has the old name any more, the layer association is the same
 and the new name has no override yet. Static parameters are written through `UMaterialInstance::UpdateStaticPermutation`,
 and only when something changed, because it recompiles the instance.
+`SyncOverrides` is the part that material instances and function instances share. `SyncFunctionInstance` only changes the stored values; the caller
+has to call `UMaterialEditingLibrary::UpdateMaterialFunction` afterwards, so that the materials using the instance are recompiled. It collects the parameters from
+the base function and all functions called inside it.
 
 ### Using the node from a script
 
@@ -189,6 +199,12 @@ Observed in 5.8 and 5.9.
 - **Bits are not connected to anything**, so the instance editor treats them as inactive and does not list them. The *Show Inactive* button of
   the instance editor lists them anyway; this is a known cosmetic limit without a hook to avoid it. The *Parameters* panel of the material
   editor would list them too. It works on a copy of the material in the transient package, where the bits do not register themselves (`GetParameterValue`).
+- **The Layer Parameters panel shows a heading for every parameter group**, even if all of its parameters are hidden. The bits therefore report the group of
+  their switch or, in a layer or blend, the default group of scalar parameters (`UMaterialExpressionEnumStaticSwitchBit::GetParameterValue`). They must not do the
+  latter elsewhere: the engine tells groups apart by name only, and one global parameter moves a whole group, with the parameters of all layers, to the details.
+  An ordinary function does not know that a layer calls it, so a switch without a group in such a function still causes an empty "Static Switch Parameter Values" heading.
+- **The editor of a function or layer instance rebuilds its whole panel after every change.** An open dropdown closes as soon as the keyboard moves the selection.
+  This is the engine's behaviour for every parameter with a dropdown.
 - **Rebuilding a node's pins can merge connections.** `UEdGraphNode::ReconstructNode` finds the new pin by name, then by index. After an option was
   removed, two old pins can end up on one new pin, and only the first connection survives. `RefreshGraphNode` therefore connects the pins again.
   Do not replace it with `UMaterialGraphNode::RecreateAndLinkNode`: that relinks the whole graph from the expressions, which would drop the
@@ -196,6 +212,9 @@ Observed in 5.8 and 5.9.
 - **The new material translator** (`r.Material.Translator.EnableNew`, off by default) exports its emitter to plugins only since 5.9.
   `ENUM_STATIC_SWITCH_NEW_TRANSLATOR` guards everything that needs it. In 5.8 `Build` calls the base class, which reports the
   expression as unsupported. This macro is the only version difference in the plugin.
+- **Parameters in material layers have an association and an index** (`FMaterialParameterInfo`). The classic translator adds them by itself
+  in `StaticBoolParameter`. The new one does not tell plugins which layer it is translating, so `FindCurrentLayer` creates a parameter value that is never
+  used and reads the layer from it. `SubstrateGenerateMaterialTopologyTree` runs before anything can be emitted and therefore only looks at global parameters.
 - **A pasted node first belongs to its graph node**, not to the material, and still points at the bits of the original.
   `EnsureStaticBits` therefore checks the owner and the outer of each bit before it reuses it.
 - **Pasting and undo call `PostEditChangeProperty` without naming a property.** For a pasted node this happens while it still has the options it was
@@ -212,7 +231,7 @@ runtime comparisons (all branches stay in the shader, and texture objects or mat
 ## 7. Tests
 
 `Source/EnumStaticSwitchEditor/Private/EnumStaticSwitchTests.cpp` holds automation tests that build their own materials; no
-project content is needed, and nothing is left behind (`SaveAndReload` writes to the `Saved` folder of the project and cleans up). They need a GPU, since they translate and compile real shaders. Build the editor target of a project that contains the plugin, then run:
+project content is needed, and nothing is left behind (`SaveAndReload` and `FunctionInstanceReload` write to the `Saved` folder of the project and clean up). They need a GPU, since they translate and compile real shaders. Build the editor target of a project that contains the plugin, then run:
 
 ```
 UnrealEditor-Cmd.exe <Project>.uproject -ExecCmds="Automation RunTests EnumStaticSwitch;Quit" -TestExit="Automation Test Queue Empty" -unattended -nopause -nosplash -RenderOffScreen -log
@@ -224,6 +243,7 @@ To run one test, use its full name, for example `Automation RunTests EnumStaticS
 | Test | Covers |
 |---|---|
 | `OnlySelectedBranchIsCompiled` | 16 options; the generated shader contains exactly the selected branch |
+| `BrokenOptionOnlyMattersWhenSelected` | HLSL that does not compile in one option; also proves that `GetErrors` runs the shader compiler |
 | `PermutationsAndInheritance` | Parent and child instances, shared shader maps, adding and removing options |
 | `AnyDataType` | Texture objects, material attributes, unconnected options |
 | `SharedNamesRenameAndCopies` | Nodes that share a name, a node that joins an existing name, the default option after list edits, duplicating, deleting, renaming |
@@ -234,14 +254,32 @@ To run one test, use its full name, for example `Automation RunTests EnumStaticS
 | `SaveAndReload` | Assets saved, unloaded and loaded again; the parameter renamed while the instance is not loaded |
 | `InsideMaterialFunction` | A node inside a function, rename included |
 | `MaterialFunctionEditorApply` | Editing and applying the function in a real function editor |
+| `FunctionInstanceReload` | A function instance and the material that uses it are not loaded while the parameter is renamed; the same with an instance that has a dropdown value but no bits |
+| `FunctionAndLayerInstances` | Picking an option in the editors of a function instance and a layer instance, Apply, override on and off, renaming |
+| `MaterialLayers` | A separate selection for each layer and blend, a function nested in a layer, child instances, adding, moving and removing layers |
+| `MaterialLayersEditor` | The objects behind the Layer Parameters panel, parameter groups included |
+| `Substrate` | Skipped (and reported as passed) unless Substrate is on. Each option against the same graph without the switch and against static switches of the engine |
 | `NewMaterialTranslator` | Skipped (and reported as passed) unless the editor runs with `-dpcvars=r.Material.Translator.EnableNew=1` on 5.9 or newer |
 | `InstanceEditorDropdown` | The objects behind the instance editor, override on and off |
 | `MaterialEditorRoundTrip` | Paste (also of an outdated copy), undo, redo, rename and Apply in a real material editor with an instance editor open |
 
 The tests recognise a branch by a marker text in a Custom node (`MakeBranch`, `FindBranches`): the marker appears in the generated HLSL only if the branch was translated.
-Some checks run a few frames later through latent commands, because the instance update is deferred.
+Some checks run a few frames later through latent commands, because the instance update is deferred. The engine broadcasts `OnObjectModified` once per object
+and frame, so a test that plays two user actions has to give each one a frame of its own.
 
-After a change, run the tests on every supported engine version, on 5.9 also with the new translator, and package once with
+`GetErrors` draws a thumbnail before it reads the errors: the editor compiles the shaders of a material only when something is drawn with them. Without it, a test only
+covers the translation.
+
+The console variable for the new translator only permits it; each material still has to opt in. The tests do this with `UseNewTranslator`. A test that does not call it runs with
+the classic translator, whatever the arguments are.
+
+Substrate is a project setting that is read at startup. These arguments turn it on for one run, without changing the project (format 1 is the adaptive GBuffer, 0 the blendable one):
+
+```
+-ini:Engine:[/Script/Engine.RendererSettings]:r.Substrate=True,[/Script/Engine.RendererSettings]:r.Substrate.ProjectGBufferFormat=1
+```
+
+After a change, run the tests on every supported engine version, without Substrate and with both of its GBuffer formats, on 5.9 also with the new translator, and package once with
 `RunUAT BuildPlugin -Plugin=<...>/EnumStaticSwitch.uplugin -Package=<output folder> -StrictIncludes`. The test build uses unity files and can hide a missing include.
 
 ## 8. How to make common changes
@@ -267,13 +305,21 @@ After a change, run the tests on every supported engine version, on 5.9 also wit
 
 ## 10. Known limits
 
-- Not tested: Substrate, Material Layers, material function instances, platforms other than Windows. The Substrate functions of the node are written after the same
-  scheme as the rest, but no test covers them.
-- With the new material translator, an override inside a material layer is reported as an error (`ResolveIndexMIR`): the engine does not tell plugins which layer is being translated.
-- `SyncInstance` handles `UMaterialInstance` only. There is no equivalent for `UMaterialFunctionInstance`: renaming the parameter loses the selection there.
+- Not tested: platforms other than Windows.
+- Not tested: cooking a function instance that has not been saved since a parameter was renamed. Such an instance is repaired one tick after loading, which may be too
+  late for the cooker. Loading and saving it in the editor first avoids the question.
+- Material layers cannot output Substrate data. This is a limit of the engine (`UMaterialExpressionMaterialAttributeLayers::IsResultSubstrateMaterial`), not of the node.
+- Substrate: `GatherSubstrateMaterialInfo` collects the shading models of all options, because it runs before the selection is known. A material that mixes lit and unlit
+  options therefore keeps the lit shading model in `PixelMaterialInputs.ShadingModel` even while an unlit option is selected. The static switches of the engine do the same.
+- In 5.9 a layered material does not compile if Substrate and the new material translator are both on, with or without this plugin (missing member `SubstrateFrontMaterial0`).
+  The layer tests check this with a material that contains only engine nodes, and skip the shader compilation while it is the case.
+- With Substrate and the new material translator in 5.9, a switch between a BSDF and a Substrate operator such as `Vertical Layer` does not compile ("Invalid SubstrateSlabBSDF
+  operator and BSDF indices"). `UpdateSubstrateNodeIdentifierStack` in the engine only follows a fixed list of operator nodes, so the static switches of the engine fail in the
+  same way. A switch that goes straight to *Front Material* works, also from inside a function, and the classic translator, which is the default, has no such limit.
 - `UMaterialEditingLibrary::ClearAllMaterialInstanceParameters` removes the scalar but not the static parameters. Without a following
   `UpdateMaterialInstance` the selection comes back when the instance is loaded.
 - An instance that was not loaded while the parameter was renamed is repaired in memory when it is loaded, not on disk. It is stored in the new form the next time it is saved.
+  A function instance is repaired one tick after loading, because the materials that use it have to be recompiled too, and is marked as changed.
 - Two nodes with the same parameter name but different option lists, one in a material and one in a function used by it, are not detected.
 - Without the plugin the engine drops the nodes and their connections when it loads a material. Saving the material in that state makes the loss permanent.
 - Every combination of options in use is one shader permutation. The plugin does nothing to limit their number.

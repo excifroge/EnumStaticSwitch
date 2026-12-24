@@ -8,6 +8,7 @@
 #include "MaterialEditor/MaterialEditorInstanceConstant.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialFunction.h"
+#include "Materials/MaterialFunctionInstance.h"
 #include "Materials/MaterialInstance.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "Modules/ModuleManager.h"
@@ -69,7 +70,17 @@ private:
 			{
 				TGuardValue<bool> Guard(bSyncing, true);
 				SyncOpenEditors(*Instance);
-				EnumStaticSwitch::SyncInstance(*Instance, EnumStaticSwitch::ETruth::Dropdown);
+
+				// The editor of a function or layer instance works on a temporary material instance and replaces it after every
+				// change. It moves the values over by guid, which the engine only fills in for its own scalar parameter node.
+				// The bits arrive, the dropdown value does not. The deferred pass adds the guid in the function instance itself.
+				const UMaterial* Material = Instance->GetMaterial();
+				const bool bEditsFunctionInstance = Material && Material->bIsFunctionPreviewMaterial;
+				EnumStaticSwitch::SyncInstance(*Instance, bEditsFunctionInstance ? EnumStaticSwitch::ETruth::Bits : EnumStaticSwitch::ETruth::Dropdown);
+				if (bEditsFunctionInstance)
+				{
+					ScheduleDeferredSync();
+				}
 			}
 		}
 		else if (Object && (Object->IsA<UMaterial>() || Object->IsA<UMaterialFunction>()))
@@ -117,6 +128,15 @@ private:
 	/** Covers instances that were not loaded when the material changed. */
 	void OnAssetLoaded(UObject* Object)
 	{
+		if (UMaterialFunctionInstance* FunctionInstance = Cast<UMaterialFunctionInstance>(Object))
+		{
+			// The materials that use it have to be updated as well, which has to wait until everything is loaded.
+			if (EnumStaticSwitch::UsesEnumStaticSwitch(*FunctionInstance))
+			{
+				ScheduleDeferredSync();
+			}
+			return;
+		}
 		UMaterialInstanceConstant* Instance = Cast<UMaterialInstanceConstant>(Object);
 		if (Instance && EnumStaticSwitch::UsesEnumStaticSwitch(*Instance))
 		{
@@ -137,6 +157,20 @@ private:
 	{
 		DeferredSyncHandle.Reset();
 		TGuardValue<bool> Guard(bSyncing, true);
+
+		// First, because material instances inherit from them. Updating one recompiles materials, so collect them beforehand.
+		TArray<UMaterialFunctionInstance*> ChangedFunctionInstances;
+		for (TObjectIterator<UMaterialFunctionInstance> It; It; ++It)
+		{
+			if (IsValid(*It) && EnumStaticSwitch::SyncFunctionInstance(**It))
+			{
+				ChangedFunctionInstances.Add(*It);
+			}
+		}
+		for (UMaterialFunctionInstance* FunctionInstance : ChangedFunctionInstances)
+		{
+			UMaterialEditingLibrary::UpdateMaterialFunction(FunctionInstance, nullptr);
+		}
 
 		TSet<UMaterial*> ChangedMaterials;
 		for (TObjectIterator<UMaterialInstanceConstant> It; It; ++It)

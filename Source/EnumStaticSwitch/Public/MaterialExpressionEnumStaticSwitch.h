@@ -162,7 +162,7 @@ private:
 	void RefreshGraphNode(const TArray<FName>& OldNames);
 	int32 ResolveIndex(FMaterialCompiler* Compiler) const;
 #if ENUM_STATIC_SWITCH_NEW_TRANSLATOR
-	int32 ResolveIndexMIR(MIR::FEmitter& Emitter) const;
+	int32 ResolveIndexMIR(MIR::FEmitter& Emitter, bool bInGraph) const;
 #endif
 	EMaterialValueType FindConnectedType(int32 SkipIndex) const;
 

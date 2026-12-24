@@ -21,20 +21,34 @@
 #include "MaterialGraph/MaterialGraphNode.h"
 #include "MaterialShared.h"
 #include "Materials/Material.h"
+#include "Materials/MaterialExpressionAdd.h"
+#include "Materials/MaterialExpressionBlendMaterialAttributes.h"
+#include "Materials/MaterialExpressionComponentMask.h"
 #include "Materials/MaterialExpressionCustom.h"
+#include "Materials/MaterialExpressionFunctionInput.h"
 #include "Materials/MaterialExpressionFunctionOutput.h"
 #include "Materials/MaterialExpressionMakeMaterialAttributes.h"
+#include "Materials/MaterialExpressionMaterialAttributeLayers.h"
 #include "Materials/MaterialExpressionMaterialFunctionCall.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
+#include "Materials/MaterialExpressionStaticSwitch.h"
 #include "Materials/MaterialExpressionStaticSwitchParameter.h"
+#include "Materials/MaterialExpressionSubstrate.h"
 #include "Materials/MaterialExpressionTextureObject.h"
 #include "Materials/MaterialExpressionTextureSample.h"
 #include "Materials/MaterialFunction.h"
+#include "Materials/MaterialFunctionMaterialLayer.h"
+#include "Materials/MaterialFunctionMaterialLayerBlend.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "Misc/PackageName.h"
+#include "ObjectTools.h"
 #include "PackageTools.h"
+#include "RenderUtils.h"
+#include "RenderingThread.h"
+#include "ShaderCompiler.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "Tests/AutomationCommon.h"
+#include "UObject/Linker.h"
 #include "UObject/Package.h"
 #include "UObject/SavePackage.h"
 #include "UObject/StrongObjectPtr.h"
@@ -44,8 +58,24 @@ namespace EnumStaticSwitchTests
 {
 	constexpr EAutomationTestFlags TestFlags = EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter;
 
+	/** Removes the files of SaveAsset. A file with the name of a new package would keep that package from being saved. */
+	static bool DeleteSavedAssets()
+	{
+		TArray<UObject*> Packages;
+		for (TObjectIterator<UPackage> It; It; ++It)
+		{
+			if (It->GetName().StartsWith(TEXT("/Temp/EnumStaticSwitch/")))
+			{
+				Packages.Add(*It);
+			}
+		}
+		ResetLoaders(Packages); // Closes the files
+		return IFileManager::Get().DeleteDirectory(*FPackageName::LongPackageNameToFilename(TEXT("/Temp/EnumStaticSwitch")), false, true);
+	}
+
 	static UPackage* MakePackage(const TCHAR* Name)
 	{
+		[[maybe_unused]] static const bool bClean = DeleteSavedAssets(); // An interrupted run may have left files behind
 		static int32 Counter = 0;
 		UPackage* Package = CreatePackage(*FString::Printf(TEXT("/Temp/EnumStaticSwitch/%s_%d"), Name, ++Counter));
 		Package->SetFlags(RF_Transient);
@@ -108,6 +138,26 @@ namespace EnumStaticSwitchTests
 		return Source;
 	}
 
+	/** The first lines that differ, or nothing. For Substrate the engine writes the random guids of the expressions into a comment. */
+	static FString FindDifference(const FString& A, const FString& B)
+	{
+		TArray<FString> LinesA;
+		TArray<FString> LinesB;
+		A.ParseIntoArrayLines(LinesA);
+		B.ParseIntoArrayLines(LinesB);
+		for (int32 Index = 0; Index < FMath::Max(LinesA.Num(), LinesB.Num()); ++Index)
+		{
+			const FString LineA = LinesA.IsValidIndex(Index) ? LinesA[Index].TrimStartAndEnd() : FString();
+			const FString LineB = LinesB.IsValidIndex(Index) ? LinesB[Index].TrimStartAndEnd() : FString();
+			const bool bGuids = LineA.StartsWith(TEXT("GUID=")) && LineB.StartsWith(TEXT("GUID="));
+			if (LineA != LineB && !bGuids)
+			{
+				return FString::Printf(TEXT("line %d: '%s' / '%s'"), Index, *LineA.Left(300), *LineB.Left(300));
+			}
+		}
+		return FString();
+	}
+
 	/** Lists the branches found in the generated shader, e.g. "2" or "0,3". */
 	static FString FindBranches(UMaterialInterface* Material, int32 Count)
 	{
@@ -127,11 +177,33 @@ namespace EnumStaticSwitchTests
 		return FString::Join(Found, TEXT(","));
 	}
 
-	static FString GetErrors(const UMaterialInterface* Material)
+	/** Switches a material to the experimental new translator if the editor was started with it. */
+	static bool UseNewTranslator(UMaterial& Material)
 	{
-		const FMaterialResource* Resource = Material->GetMaterialResource(GMaxRHIShaderPlatform);
-		const_cast<FMaterialResource*>(Resource)->FinishCompilation();
-		return FString::Join(Resource->GetCompileErrors(), TEXT("|"));
+#if ENUM_STATIC_SWITCH_NEW_TRANSLATOR
+		const IConsoleVariable* Enable = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Material.Translator.EnableNew"));
+		if (Enable && Enable->GetInt() != 0)
+		{
+			Material.bEnableNewHLSLGeneratorOverridden = true;
+			Material.bEnableNewHLSLGenerator = true;
+			return true;
+		}
+#endif
+		return false;
+	}
+
+	/** Errors of the translation and of the shader compiler. */
+	static FString GetErrors(UMaterialInterface* Material)
+	{
+		Material->GetMaterialResource(GMaxRHIShaderPlatform)->FinishCompilation();
+		if (Material->GetMaterialResource(GMaxRHIShaderPlatform)->GetCompileErrors().IsEmpty())
+		{
+			// The editor compiles the shaders of a material when something is drawn with them.
+			ThumbnailTools::RenderThumbnail(Material, 64, 64, ThumbnailTools::EThumbnailTextureFlushMode::NeverFlush);
+			FlushRenderingCommands();
+			GShaderCompilingManager->FinishAllCompilation();
+		}
+		return FString::Join(Material->GetMaterialResource(GMaxRHIShaderPlatform)->GetCompileErrors(), TEXT("|"));
 	}
 
 	static bool SaveAsset(UObject* Asset)
@@ -188,6 +260,27 @@ bool FEnumStaticSwitchStripTest::RunTest(const FString&)
 		Select(Instance, Index);
 		TestEqual(FString::Printf(TEXT("instance option %d"), Index), FindBranches(Instance, Count), FString::FromInt(Index));
 	}
+	return true;
+}
+
+/** One option holds code that does not compile. It must only matter while it is selected. */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FEnumStaticSwitchBrokenOptionTest, "EnumStaticSwitch.BrokenOptionOnlyMattersWhenSelected", TestFlags)
+bool FEnumStaticSwitchBrokenOptionTest::RunTest(const FString&)
+{
+	UMaterial* Material = MakeMaterial(TEXT("M_Broken"));
+	UMaterialExpressionEnumStaticSwitch* Switch = MakeSwitch(Material, nullptr, 3);
+	CastChecked<UMaterialExpressionCustom>(Switch->Options[1].Input.Expression)->Code = TEXT("return ThisDoesNotExist;");
+	UMaterialEditingLibrary::ConnectMaterialProperty(Switch, TEXT(""), MP_EmissiveColor);
+	Material->PostEditChange();
+	TestEqual(TEXT("default option"), GetErrors(Material), FString());
+
+	UMaterialInstanceConstant* Instance = MakeInstance(Material, TEXT("MI_Broken"));
+	Select(Instance, 2);
+	TestEqual(TEXT("another option"), GetErrors(Instance), FString());
+	Select(Instance, 1);
+	TestTrue(TEXT("the broken option is reported"), GetErrors(Instance).Contains(TEXT("ThisDoesNotExist")));
+	Select(Instance, 0);
+	TestEqual(TEXT("back to the first option"), GetErrors(Instance), FString());
 	return true;
 }
 
@@ -584,7 +677,7 @@ bool FEnumStaticSwitchSaveTest::RunTest(const FString&)
 	TestEqual(TEXT("selection after a rename"), FindBranches(Instance, 4), FString(TEXT("2")));
 
 	Reload(true);
-	IFileManager::Get().DeleteDirectory(*FPackageName::LongPackageNameToFilename(TEXT("/Temp/EnumStaticSwitch")), false, true);
+	TestTrue(TEXT("clean up"), DeleteSavedAssets());
 	return true;
 }
 
@@ -719,6 +812,701 @@ bool FEnumStaticSwitchFunctionEditorTest::RunTest(const FString&)
 	return true;
 }
 
+namespace EnumStaticSwitchTests
+{
+	template <typename ExpressionType>
+	static ExpressionType* MakeNode(UMaterial* Material, UMaterialFunction* Function)
+	{
+		return CastChecked<ExpressionType>(UMaterialEditingLibrary::CreateMaterialExpressionEx(Material, Function, ExpressionType::StaticClass()));
+	}
+
+	static UMaterialExpressionSubstrateSlabBSDF* MakeSlab(UMaterial* Material, UMaterialFunction* Function, int32 Index)
+	{
+		UMaterialExpressionSubstrateSlabBSDF* Slab = MakeNode<UMaterialExpressionSubstrateSlabBSDF>(Material, Function);
+		Slab->EmissiveColor.Connect(0, MakeBranch(Material, Function, Index));
+		return Slab;
+	}
+
+	/** Four Substrate graphs of different shape: one slab, two slabs on top of each other, two slabs side by side, unlit. */
+	static UMaterialExpression* MakeSubstrateBranch(UMaterial* Material, UMaterialFunction* Function, int32 Index)
+	{
+		if (Index == 1)
+		{
+			UMaterialExpressionSubstrateVerticalLayering* Layering = MakeNode<UMaterialExpressionSubstrateVerticalLayering>(Material, Function);
+			Layering->Top.Connect(0, MakeSlab(Material, Function, Index));
+			Layering->Base.Connect(0, MakeSlab(Material, Function, Index));
+			return Layering;
+		}
+		if (Index == 2)
+		{
+			UMaterialExpressionSubstrateHorizontalMixing* Mixing = MakeNode<UMaterialExpressionSubstrateHorizontalMixing>(Material, Function);
+			Mixing->Background.Connect(0, MakeSlab(Material, Function, Index));
+			Mixing->Foreground.Connect(0, MakeSlab(Material, Function, Index));
+			return Mixing;
+		}
+		if (Index == 3)
+		{
+			UMaterialExpressionSubstrateUnlitBSDF* Unlit = MakeNode<UMaterialExpressionSubstrateUnlitBSDF>(Material, Function);
+			Unlit->EmissiveColor.Connect(0, MakeBranch(Material, Function, Index));
+			return Unlit;
+		}
+		return MakeSlab(Material, Function, Index);
+	}
+
+	static UMaterialExpressionEnumStaticSwitch* MakeSubstrateSwitch(UMaterial* Material, UMaterialFunction* Function, int32 NumOptions)
+	{
+		UMaterialExpressionEnumStaticSwitch* Switch = MakeSwitch(Material, Function, NumOptions);
+		for (int32 Index = 0; Index < NumOptions; ++Index)
+		{
+			Switch->Options[Index].Input.Connect(0, MakeSubstrateBranch(Material, Function, Index));
+		}
+		return Switch;
+	}
+
+	/** What the translator found out about the Substrate graph. */
+	static FString DescribeSubstrate(UMaterialInterface* Material)
+	{
+		const FString Errors = GetErrors(Material);
+		const FSubstrateMaterialCompilationOutput& Output = Material->GetMaterialResource(GMaxRHIShaderPlatform)->GetGameThreadShaderMap()->GetSubstrateMaterialCompilationOutput();
+		return FString::Printf(TEXT("type %d, closures %d of %d, uints %d, bytes %d, features %d, bases %d, errors '%s'"),
+			Output.SubstrateMaterialType, Output.SubstrateClosureCount, Output.RequestedClosurePerPixel, Output.SubstrateUintPerPixel,
+			Output.RequestedBytePerPixel, static_cast<int32>(Output.SubstrateMaterialBsdfFeatures), Output.SharedLocalBasesCount, *Errors);
+	}
+}
+
+/** Every option has to give the same result as its graph without the switch. */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FEnumStaticSwitchSubstrateTest, "EnumStaticSwitch.Substrate", TestFlags)
+bool FEnumStaticSwitchSubstrateTest::RunTest(const FString&)
+{
+	if (!Substrate::IsSubstrateEnabled())
+	{
+		AddInfo(TEXT("SKIPPED: run with -ini:Engine:[/Script/Engine.RendererSettings]:r.Substrate=True to cover Substrate"));
+		return true;
+	}
+	AddInfo(Substrate::IsSubstrateBlendableGBufferEnabled(GMaxRHIShaderPlatform) ? TEXT("blendable GBuffer") : TEXT("adaptive GBuffer"));
+
+	enum class EPlace { FrontMaterial, BelowOperator, InFunction };
+	for (const EPlace Place : { EPlace::FrontMaterial, EPlace::BelowOperator, EPlace::InFunction })
+	{
+		const TCHAR* PlaceName = Place == EPlace::FrontMaterial ? TEXT("front material") : Place == EPlace::BelowOperator ? TEXT("below an operator") : TEXT("in a function");
+		// Unlit cannot be combined with other BSDFs.
+		const int32 NumOptions = Place == EPlace::BelowOperator ? 3 : 4;
+
+		auto Finish = [this, Place](UMaterial* Material, UMaterialExpression* Node)
+		{
+			if (Place == EPlace::BelowOperator)
+			{
+				UMaterialExpressionSubstrateVerticalLayering* Layering = MakeNode<UMaterialExpressionSubstrateVerticalLayering>(Material, nullptr);
+				Layering->Top.Connect(0, Node);
+				Layering->Base.Connect(0, MakeNode<UMaterialExpressionSubstrateSlabBSDF>(Material, nullptr));
+				Node = Layering;
+			}
+			Material->GetEditorOnlyData()->FrontMaterial.Connect(0, Node);
+			const bool bNewTranslator = UseNewTranslator(*Material);
+			Material->PostEditChange();
+			TestEqual(TEXT("new translator active"), Material->IsUsingNewHLSLGenerator(), bNewTranslator);
+		};
+
+		UMaterial* Material = MakeMaterial(TEXT("M_Substrate"));
+		UMaterialExpression* Node = nullptr;
+		if (Place == EPlace::InFunction)
+		{
+			UMaterialFunction* Function = NewObject<UMaterialFunction>(MakePackage(TEXT("MF_Substrate")), TEXT("MF_Substrate"), RF_Public | RF_Standalone | RF_Transactional);
+			MakeNode<UMaterialExpressionFunctionOutput>(nullptr, Function)->A.Connect(0, MakeSubstrateSwitch(nullptr, Function, NumOptions));
+			Function->PostEditChange();
+			UMaterialExpressionMaterialFunctionCall* Call = MakeNode<UMaterialExpressionMaterialFunctionCall>(Material, nullptr);
+			Call->SetMaterialFunction(Function);
+			Node = Call;
+		}
+		else
+		{
+			Node = MakeSubstrateSwitch(Material, nullptr, NumOptions);
+		}
+		TestTrue(FString::Printf(TEXT("%s: result is Substrate"), PlaceName), Node->IsResultSubstrateMaterial(0));
+		Finish(Material, Node);
+
+		UMaterialInstanceConstant* Instance = MakeInstance(Material, TEXT("MI_Substrate"));
+		TSet<FString> Seen;
+		for (int32 Index = 0; Index < NumOptions; ++Index)
+		{
+			const FString What = FString::Printf(TEXT("%s, option %d"), PlaceName, Index);
+			UMaterial* Reference = MakeMaterial(TEXT("M_SubstrateReference"));
+			Finish(Reference, MakeSubstrateBranch(Reference, nullptr, Index));
+
+			// Some settings depend on all branches, because the engine collects them before it knows the selection.
+			// Its own static switches do the same, so compare the shader code with them.
+			UMaterial* EngineReference = MakeMaterial(TEXT("M_SubstrateEngineSwitches"));
+			UMaterialExpression* Chain = MakeSubstrateBranch(EngineReference, nullptr, 0);
+			for (int32 Other = 1; Other < NumOptions; ++Other)
+			{
+				UMaterialExpressionStaticSwitch* EngineSwitch = MakeNode<UMaterialExpressionStaticSwitch>(EngineReference, nullptr);
+				EngineSwitch->A.Connect(0, MakeSubstrateBranch(EngineReference, nullptr, Other));
+				EngineSwitch->B.Connect(0, Chain);
+				EngineSwitch->DefaultValue = Other == Index;
+				Chain = EngineSwitch;
+			}
+			Finish(EngineReference, Chain);
+			if (EngineReference->IsUsingNewHLSLGenerator() && Place == EPlace::BelowOperator)
+			{
+				if (const FString Errors = GetErrors(EngineReference); !Errors.IsEmpty())
+				{
+					AddInfo(FString::Printf(TEXT("SKIPPED: %s, the new translator cannot compile the static switches of the engine there either: %s"), PlaceName, *Errors.Left(200)));
+					break;
+				}
+			}
+			Select(Instance, Index);
+
+			TestEqual(What + TEXT(": compiled branch"), FindBranches(Instance, 4), FString::FromInt(Index));
+			const FString Expected = DescribeSubstrate(Reference);
+			TestTrue(What + TEXT(": reference compiles, ") + Expected, Expected.EndsWith(TEXT("errors ''")));
+			TestEqual(What + TEXT(": same as without the switch"), DescribeSubstrate(Instance), Expected);
+			TestEqual(What + TEXT(": first difference to the shader code with engine switches"), FindDifference(GetSource(Instance), GetSource(EngineReference)), FString());
+			Seen.Add(Expected);
+		}
+		TestTrue(FString::Printf(TEXT("%s: the options differ"), PlaceName), Seen.Num() != 1);
+	}
+	return true;
+}
+
+namespace EnumStaticSwitchTests
+{
+	/** Layer with one switch of its own (branches 0-3) and one in a nested function (branches 4-7), and a blend with branches 8-11. */
+	struct FLayerAssets
+	{
+		UMaterialFunctionMaterialLayer* Layer = nullptr;
+		UMaterialFunctionMaterialLayerBlend* Blend = nullptr;
+		UMaterial* Material = nullptr;
+	};
+
+	/** bEngineNodesOnly: the same setup without any node of this plugin, to tell its errors from those of the engine. */
+	static FLayerAssets MakeLayerAssets(bool bEngineNodesOnly = false)
+	{
+		auto MakeSource = [bEngineNodesOnly](UMaterialFunction* Function, const TCHAR* Name, int32 FirstBranch) -> UMaterialExpression*
+		{
+			if (bEngineNodesOnly)
+			{
+				return MakeBranch(nullptr, Function, FirstBranch);
+			}
+			return MakeSwitch(nullptr, Function, 4, Name, FirstBranch);
+		};
+
+		constexpr EObjectFlags Flags = RF_Public | RF_Standalone | RF_Transactional;
+		FLayerAssets Assets;
+
+		UMaterialFunction* Nested = NewObject<UMaterialFunction>(MakePackage(TEXT("MF_Nested")), TEXT("MF_Nested"), Flags);
+		MakeNode<UMaterialExpressionFunctionOutput>(nullptr, Nested)->A.Connect(0, MakeSource(Nested, TEXT("Detail"), 4));
+		Nested->PostEditChange();
+
+		auto MakeLayer = [&MakeSource, Nested](int32 FirstBranch)
+		{
+			UMaterialFunctionMaterialLayer* Layer = NewObject<UMaterialFunctionMaterialLayer>(MakePackage(TEXT("ML_Switch")), TEXT("ML_Switch"), Flags);
+			Layer->SetMaterialFunctionUsage(EMaterialFunctionUsage::MaterialLayer);
+			UMaterialExpressionMaterialFunctionCall* Call = MakeNode<UMaterialExpressionMaterialFunctionCall>(nullptr, Layer);
+			Call->SetMaterialFunction(Nested);
+			UMaterialExpressionAdd* Add = MakeNode<UMaterialExpressionAdd>(nullptr, Layer);
+			Add->A.Connect(0, MakeSource(Layer, TEXT("Mode"), FirstBranch));
+			Add->B.Connect(0, Call);
+			UMaterialExpressionMakeMaterialAttributes* Attributes = MakeNode<UMaterialExpressionMakeMaterialAttributes>(nullptr, Layer);
+			Attributes->EmissiveColor.Connect(0, Add);
+			MakeNode<UMaterialExpressionFunctionOutput>(nullptr, Layer)->A.Connect(0, Attributes);
+			Layer->PostEditChange();
+			UMaterialEditingLibrary::UpdateMaterialFunction(Layer, nullptr); // Registers the nested function
+			return Layer;
+		};
+		Assets.Layer = MakeLayer(0);
+
+		Assets.Blend = NewObject<UMaterialFunctionMaterialLayerBlend>(MakePackage(TEXT("MLB_Switch")), TEXT("MLB_Switch"), Flags);
+		Assets.Blend->SetMaterialFunctionUsage(EMaterialFunctionUsage::MaterialLayerBlend);
+		UMaterialExpressionBlendMaterialAttributes* Blend = MakeNode<UMaterialExpressionBlendMaterialAttributes>(nullptr, Assets.Blend);
+		for (const EBlendInputRelevance Relevance : { EBlendInputRelevance::Bottom, EBlendInputRelevance::Top })
+		{
+			UMaterialExpressionFunctionInput* Input = MakeNode<UMaterialExpressionFunctionInput>(nullptr, Assets.Blend);
+			Input->InputType = FunctionInput_MaterialAttributes;
+			Input->InputName = Relevance == EBlendInputRelevance::Top ? TEXT("Top Layer") : TEXT("Bottom Layer");
+			Input->BlendInputRelevance = Relevance;
+			Input->SortPriority = static_cast<int32>(Relevance);
+			(Relevance == EBlendInputRelevance::Top ? Blend->B : Blend->A).Connect(0, Input);
+		}
+		UMaterialExpressionComponentMask* Mask = MakeNode<UMaterialExpressionComponentMask>(nullptr, Assets.Blend);
+		Mask->R = true;
+		Mask->Input.Connect(0, MakeSource(Assets.Blend, TEXT("Mask"), 8));
+		Blend->Alpha.Connect(0, Mask);
+		MakeNode<UMaterialExpressionFunctionOutput>(nullptr, Assets.Blend)->A.Connect(0, Blend);
+		Assets.Blend->PostEditChange();
+
+		Assets.Material = MakeMaterial(TEXT("M_Layers"));
+		Assets.Material->bUseMaterialAttributes = true;
+		UseNewTranslator(*Assets.Material);
+		UMaterialExpressionMaterialAttributeLayers* Stack = MakeNode<UMaterialExpressionMaterialAttributeLayers>(Assets.Material, nullptr);
+		Stack->DefaultLayers.Empty();
+		Stack->DefaultLayers.AddDefaultBackgroundLayer();
+		Stack->DefaultLayers.AppendBlendedLayer();
+		Stack->DefaultLayers.Layers[0] = Assets.Layer;
+		Stack->DefaultLayers.Layers[1] = bEngineNodesOnly ? MakeLayer(1) : Assets.Layer;
+		Stack->DefaultLayers.Blends[0] = Assets.Blend;
+		Stack->RebuildLayerGraph(false);
+		Assets.Material->GetEditorOnlyData()->MaterialAttributes.Connect(0, Stack);
+		Assets.Material->PostEditChange();
+		return Assets;
+	}
+
+	/** Whether the engine can compile a layered material without this plugin. */
+	static bool CanEngineCompileLayers(FAutomationTestBase& Test)
+	{
+		const FLayerAssets Assets = MakeLayerAssets(true);
+		const FString Errors = GetErrors(Assets.Material);
+		if (UseNewTranslator(*Assets.Material))
+		{
+			Test.TestTrue(TEXT("new translator active"), Assets.Material->IsUsingNewHLSLGenerator());
+			if (Substrate::IsSubstrateEnabled() && !Errors.IsEmpty())
+			{
+				Test.AddInfo(TEXT("SKIPPED: shader compilation, the engine cannot compile material layers with Substrate and the new translator: ") + Errors.Left(400));
+				return false;
+			}
+		}
+		Test.TestEqual(TEXT("material layers without the plugin compile"), Errors, FString());
+		return true;
+	}
+
+	static FMaterialParameterInfo InLayer(int32 Index, FName Name = TEXT("Mode")) { return FMaterialParameterInfo(Name, EMaterialParameterAssociation::LayerParameter, Index); }
+	static FMaterialParameterInfo InBlend(int32 Index, FName Name = TEXT("Mask")) { return FMaterialParameterInfo(Name, EMaterialParameterAssociation::BlendParameter, Index); }
+
+	static void Select(UMaterialInstanceConstant* Instance, const FMaterialParameterInfo& Info, float Index)
+	{
+		Instance->SetScalarParameterValueEditorOnly(Info, Index);
+		UMaterialEditingLibrary::UpdateMaterialInstance(Instance);
+	}
+
+	/** Changes the layer stack of an instance the way the Layer Parameters panel does. */
+	static void EditLayers(UMaterialInstanceConstant* Instance, TFunctionRef<void(FMaterialLayersFunctions&)> Edit)
+	{
+		FMaterialLayersFunctions Layers;
+		verify(Instance->GetMaterialLayers(Layers));
+		Edit(Layers);
+		{
+			FMaterialInstanceParameterUpdateContext Context(Instance);
+			Context.SetMaterialLayers(Layers);
+		}
+		Instance->PostEditChange();
+	}
+
+	/** Branches that are compiled if only the layers up to the given one are visible. */
+	static FString FindBranchesUpToLayer(UMaterialInstanceConstant* Instance, int32 LastLayer)
+	{
+		UMaterialInstanceConstant* Probe = MakeInstance(Instance, TEXT("MI_Probe"));
+		EditLayers(Probe, [LastLayer](FMaterialLayersFunctions& Layers)
+		{
+			for (int32 Index = LastLayer + 1; Index < Layers.Layers.Num(); ++Index)
+			{
+				Layers.SetBlendedLayerVisibility(Index, false);
+			}
+		});
+		return FindBranches(Probe, 12);
+	}
+
+	template <typename PredicateType>
+	static UMaterialEditorInstanceConstant* FindInstanceEditor(PredicateType Predicate)
+	{
+		UMaterialEditorInstanceConstant* Editor = nullptr;
+		for (TObjectIterator<UMaterialEditorInstanceConstant> It; It; ++It)
+		{
+			Editor = Predicate(**It) ? *It : Editor;
+		}
+		return Editor;
+	}
+
+	static UDEditorScalarParameterValue* FindDropdown(UMaterialEditorInstanceConstant* Editor, const FMaterialParameterInfo& Info)
+	{
+		for (FEditorParameterGroup& Group : Editor->ParameterGroups)
+		{
+			for (UDEditorParameterValue* Parameter : Group.Parameters)
+			{
+				if (Parameter && Parameter->ParameterInfo == Info)
+				{
+					return Cast<UDEditorScalarParameterValue>(Parameter);
+				}
+			}
+		}
+		return nullptr;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FEnumStaticSwitchLayersTest, "EnumStaticSwitch.MaterialLayers", TestFlags)
+bool FEnumStaticSwitchLayersTest::RunTest(const FString&)
+{
+	const FLayerAssets Assets = MakeLayerAssets();
+	// The translator skips the blend while both layers are the same, except the classic one for Substrate.
+	const FString Defaults = FindBranches(Assets.Material, 12);
+	TestTrue(TEXT("default options: ") + Defaults, Defaults == TEXT("0,4") || Defaults == TEXT("0,4,8"));
+	const bool bCanCompile = CanEngineCompileLayers(*this);
+	if (bCanCompile)
+	{
+		TestEqual(TEXT("no errors"), GetErrors(Assets.Material), FString());
+	}
+
+	// The same layer is used twice. Every use has a selection of its own.
+	UMaterialInstanceConstant* Instance = MakeInstance(Assets.Material, TEXT("MI_Layers"));
+	Select(Instance, InLayer(0), 2);
+	TestEqual(TEXT("background only"), FindBranches(Instance, 12), FString(TEXT("0,2,4,8")));
+	Select(Instance, InLayer(1), 3);
+	TestEqual(TEXT("both layers"), FindBranches(Instance, 12), FString(TEXT("2,3,4,8")));
+	Select(Instance, InLayer(1, TEXT("Detail")), 1);
+	TestEqual(TEXT("nested function in a layer"), FindBranches(Instance, 12), FString(TEXT("2,3,4,5,8")));
+	Select(Instance, InBlend(0), 2);
+	TestEqual(TEXT("blend"), FindBranches(Instance, 12), FString(TEXT("2,3,4,5,10")));
+	if (bCanCompile)
+	{
+		TestEqual(TEXT("no errors in the instance"), GetErrors(Instance), FString());
+	}
+	TestEqual(TEXT("the selections belong to the right layers"), FindBranchesUpToLayer(Instance, 0), FString(TEXT("2,4")));
+
+	UMaterialInstanceConstant* Child = MakeInstance(Instance, TEXT("MI_LayersChild"));
+	TestEqual(TEXT("child inherits"), FindBranches(Child, 12), FString(TEXT("2,3,4,5,10")));
+	Select(Child, InLayer(1), 1);
+	TestEqual(TEXT("child overrides one layer"), FindBranches(Child, 12), FString(TEXT("1,2,4,5,10")));
+
+	// A layer that only exists in the instance.
+	EditLayers(Instance, [&Assets](FMaterialLayersFunctions& Layers)
+	{
+		const int32 Index = Layers.AppendBlendedLayer();
+		Layers.Layers[Index] = Assets.Layer;
+		Layers.Blends[Index - 1] = Assets.Blend;
+	});
+	TestEqual(TEXT("added layer starts with the default"), FindBranches(Instance, 12), FString(TEXT("0,2,3,4,5,8,10")));
+	Select(Instance, InLayer(2), 1);
+	TestEqual(TEXT("added layer"), FindBranches(Instance, 12), FString(TEXT("1,2,3,4,5,8,10")));
+	TestEqual(TEXT("before the swap"), FindBranchesUpToLayer(Instance, 1), FString(TEXT("2,3,4,5,10")));
+
+	// Dragging a layer to another position takes its selections along.
+	Instance->SwapLayerParameterIndices(1, 2);
+	EditLayers(Instance, [](FMaterialLayersFunctions& Layers) { Layers.MoveBlendedLayer(1, 2); });
+	TestEqual(TEXT("all layers after the swap"), FindBranches(Instance, 12), FString(TEXT("1,2,3,4,5,8,10")));
+	TestEqual(TEXT("after the swap"), FindBranchesUpToLayer(Instance, 1), FString(TEXT("1,2,4,8")));
+
+	Instance->RemoveLayerParameterIndex(1);
+	EditLayers(Instance, [](FMaterialLayersFunctions& Layers) { Layers.RemoveBlendedLayerAt(1); });
+	TestEqual(TEXT("after removing a layer"), FindBranches(Instance, 12), FString(TEXT("2,3,4,5,10")));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FEnumStaticSwitchLayersEditorTest, "EnumStaticSwitch.MaterialLayersEditor", TestFlags)
+bool FEnumStaticSwitchLayersEditorTest::RunTest(const FString&)
+{
+	const FLayerAssets Assets = MakeLayerAssets();
+	MakeSwitch(Assets.Material, nullptr, 4, TEXT("Base"), 0); // Not connected, but its parameters are collected
+	Assets.Material->PostEditChange();
+	UMaterialInstanceConstant* Instance = MakeInstance(Assets.Material, TEXT("MI_LayersEditor"));
+	UAssetEditorSubsystem* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+	TestTrue(TEXT("instance editor opens"), Editors->OpenEditorForAsset(Instance));
+	UMaterialEditorInstanceConstant* Editor = FindInstanceEditor([Instance](const UMaterialEditorInstanceConstant& It) { return It.SourceInstance == Instance; });
+	if (!TestNotNull(TEXT("editor object"), Editor))
+	{
+		return false;
+	}
+
+	for (const FMaterialParameterInfo& Visible : Editor->VisibleExpressions)
+	{
+		FName Name;
+		int32 Bit;
+		TestFalse(TEXT("hidden bits are not listed"), EnumStaticSwitch::ParseBitName(Visible.Name, Name, Bit));
+	}
+	// Groups are identified by name only. One with a global parameter is drawn in the details, with everything in it.
+	// The Layer Parameters panel draws a heading for every group of a layer, whether or not it has a visible parameter.
+	for (const FEditorParameterGroup& Group : Editor->ParameterGroups)
+	{
+		TSet<FMaterialParameterInfo> WithBits;
+		TSet<FMaterialParameterInfo> WithDropdown;
+		for (const UDEditorParameterValue* Parameter : Group.Parameters)
+		{
+			const FMaterialParameterInfo& Info = Parameter->ParameterInfo;
+			const FString What = FString::Printf(TEXT("%s in group \"%s\""), *Info.Name.ToString(), *Group.GroupName.ToString());
+			TestEqual(What + TEXT(": global or in a layer"), Info.Association == EMaterialParameterAssociation::GlobalParameter, Group.GroupAssociation == EMaterialParameterAssociation::GlobalParameter);
+			FName Name;
+			int32 Bit;
+			if (EnumStaticSwitch::ParseBitName(Info.Name, Name, Bit))
+			{
+				WithBits.Add(FMaterialParameterInfo(Name, Info.Association, Info.Index));
+			}
+			else
+			{
+				WithDropdown.Add(Info);
+			}
+		}
+		for (const FMaterialParameterInfo& Info : WithBits)
+		{
+			// The engine does not tell a node in an ordinary function that a layer calls this function.
+			if (Info.Association != EMaterialParameterAssociation::GlobalParameter && Info.Name != TEXT("Detail"))
+			{
+				TestTrue(FString::Printf(TEXT("%s: bits share the heading of their dropdown"), *Info.Name.ToString()), WithDropdown.Contains(Info));
+			}
+		}
+	}
+	struct FStep { FMaterialParameterInfo Info; int32 Option; const TCHAR* Expected; };
+	const FStep Steps[] = {
+		{ InLayer(0), 2, TEXT("0,2,4,8") },
+		{ InLayer(1), 3, TEXT("2,3,4,8") },
+		{ InLayer(1, TEXT("Detail")), 1, TEXT("2,3,4,5,8") },
+		{ InBlend(0), 3, TEXT("2,3,4,5,11") },
+		{ InLayer(0), 1, TEXT("1,3,4,5,11") } };
+	for (const FStep& Step : Steps)
+	{
+		const FString What = FString::Printf(TEXT("%s, association %d, index %d"), *Step.Info.Name.ToString(), static_cast<int32>(Step.Info.Association), Step.Info.Index);
+		TestTrue(What + TEXT(": listed"), Editor->VisibleExpressions.Contains(Step.Info));
+		UDEditorScalarParameterValue* Dropdown = FindDropdown(Editor, Step.Info);
+		if (TestNotNull(What, Dropdown))
+		{
+			const UObject* Enumeration = Dropdown->Enumeration.LoadSynchronous();
+			TestTrue(What + TEXT(": entries come from the node"), Enumeration && Enumeration->IsA<UMaterialExpressionEnumStaticSwitch>());
+			Dropdown->bOverride = true;
+			Dropdown->ParameterValue = Step.Option;
+			Editor->PostEditChange();
+			TestEqual(What + TEXT(": compiled branches"), FindBranches(Instance, 12), FString(Step.Expected));
+		}
+	}
+	TestEqual(TEXT("the selections belong to the right layers"), FindBranchesUpToLayer(Instance, 0), FString(TEXT("1,4")));
+	if (CanEngineCompileLayers(*this))
+	{
+		TestEqual(TEXT("no errors"), GetErrors(Instance), FString());
+	}
+	Editors->CloseAllEditorsForAsset(Instance);
+	return true;
+}
+
+/** Material layer instances and material function instances share their code; both keep a selection of their own. */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FEnumStaticSwitchFunctionInstanceTest, "EnumStaticSwitch.FunctionAndLayerInstances", TestFlags)
+bool FEnumStaticSwitchFunctionInstanceTest::RunTest(const FString&)
+{
+	constexpr EObjectFlags Flags = RF_Public | RF_Standalone | RF_Transactional;
+	UAssetEditorSubsystem* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+
+	// The editor announces a change at most once per frame, so every step gets frames of its own, like the clicks of a user.
+	auto Do = [this](TFunction<void()> Step)
+	{
+		TSharedRef<uint64> StartFrame = MakeShared<uint64>(0);
+		AddCommand(new FFunctionLatentCommand([Step, StartFrame]()
+		{
+			*StartFrame = *StartFrame ? *StartFrame : GFrameCounter;
+			if (GFrameCounter < *StartFrame + 3)
+			{
+				return false;
+			}
+			Step();
+			return true;
+		}));
+	};
+	auto FindEditor = [](UMaterialFunctionInstance* FunctionInstance)
+	{
+		return FindInstanceEditor([FunctionInstance](const UMaterialEditorInstanceConstant& It) { return It.SourceFunction == FunctionInstance; });
+	};
+	auto Edit = [this, FindEditor](UMaterialFunctionInstance* FunctionInstance, FName Name, bool bOverride, float Value)
+	{
+		UMaterialEditorInstanceConstant* Editor = FindEditor(FunctionInstance);
+		UDEditorScalarParameterValue* Parameter = Editor ? FindDropdown(Editor, FMaterialParameterInfo(Name)) : nullptr;
+		if (TestNotNull(TEXT("parameter in the editor of the function instance"), Parameter))
+		{
+			Parameter->bOverride = bOverride;
+			Parameter->ParameterValue = Value;
+			Editor->PostEditChange();
+		}
+	};
+	auto Expect = [this, FindEditor](const FString& What, UMaterialFunctionInstance* FunctionInstance, FName Name, bool bOverride, float Value)
+	{
+		UMaterialEditorInstanceConstant* Editor = FindEditor(FunctionInstance);
+		const UDEditorScalarParameterValue* Parameter = Editor ? FindDropdown(Editor, FMaterialParameterInfo(Name)) : nullptr;
+		if (TestNotNull(What + TEXT(": parameter in the editor"), Parameter))
+		{
+			TestEqual(What + TEXT(": override in the editor"), static_cast<bool>(Parameter->bOverride), bOverride);
+			TestEqual(What + TEXT(": value in the editor"), Parameter->ParameterValue, Value);
+		}
+		FMaterialParameterMetadata Stored;
+		const bool bStored = FunctionInstance->GetParameterOverrideValue(EMaterialParameterType::Scalar, Name, Stored);
+		TestEqual(What + TEXT(": stored"), bStored, bOverride);
+		if (bStored)
+		{
+			TestEqual(What + TEXT(": stored value"), Stored.Value.AsScalar(), Value);
+		}
+	};
+
+	// A layer instance as the background, the plain layer on top.
+	const FLayerAssets Assets = MakeLayerAssets();
+	UMaterialFunctionMaterialLayerInstance* LayerInstance = NewObject<UMaterialFunctionMaterialLayerInstance>(MakePackage(TEXT("MLI_Switch")), TEXT("MLI_Switch"), Flags);
+	LayerInstance->SetParent(Assets.Layer);
+	UMaterialInstanceConstant* Instance = MakeInstance(Assets.Material, TEXT("MI_LayerInstance"));
+	EditLayers(Instance, [LayerInstance](FMaterialLayersFunctions& Layers) { Layers.Layers[0] = LayerInstance; });
+
+	Do([=, this]() { TestTrue(TEXT("layer instance editor opens"), Editors->OpenEditorForAsset(LayerInstance)); });
+	Do([=]() { Edit(LayerInstance, TEXT("Mode"), true, 2.0f); });
+	Do([=, this]()
+	{
+		Expect(TEXT("layer instance"), LayerInstance, TEXT("Mode"), true, 2.0f);
+		TestEqual(TEXT("the layer instance stores the bits"), LayerInstance->StaticSwitchParameterValues.Num(), 4);
+		TestEqual(TEXT("selection of the layer instance"), FindBranches(Instance, 12), FString(TEXT("0,2,4,8")));
+		TestEqual(TEXT("it belongs to the background"), FindBranchesUpToLayer(Instance, 0), FString(TEXT("2,4")));
+		float Value = 0.0f;
+		Instance->GetScalarParameterValue(FHashedMaterialParameterInfo(InLayer(0)), Value);
+		TestEqual(TEXT("dropdown shows the selection of the layer instance"), Value, 2.0f);
+		Editors->CloseAllEditorsForAsset(LayerInstance);
+		Select(Instance, InLayer(0), 1);
+		TestEqual(TEXT("the material instance overrides it"), FindBranchesUpToLayer(Instance, 0), FString(TEXT("1,4")));
+	});
+
+	// A function instance in an ordinary function call, next to a parameter of the engine.
+	UMaterialFunction* Function = NewObject<UMaterialFunction>(MakePackage(TEXT("MF_Parent")), TEXT("MF_Parent"), Flags);
+	UMaterialExpressionEnumStaticSwitch* Switch = MakeSwitch(nullptr, Function, 4);
+	UMaterialExpressionScalarParameter* Plain = MakeNode<UMaterialExpressionScalarParameter>(nullptr, Function);
+	Plain->ParameterName = TEXT("Plain");
+	UMaterialExpressionAdd* Add = MakeNode<UMaterialExpressionAdd>(nullptr, Function);
+	Add->A.Connect(0, Switch);
+	Add->B.Connect(0, Plain);
+	MakeNode<UMaterialExpressionFunctionOutput>(nullptr, Function)->A.Connect(0, Add);
+	Function->PostEditChange();
+	UMaterialFunctionInstance* FunctionInstance = NewObject<UMaterialFunctionInstance>(MakePackage(TEXT("MFI_Switch")), TEXT("MFI_Switch"), Flags);
+	FunctionInstance->SetParent(Function);
+
+	UMaterial* Material = MakeMaterial(TEXT("M_FunctionInstance"));
+	UMaterialExpressionMaterialFunctionCall* Call = MakeNode<UMaterialExpressionMaterialFunctionCall>(Material, nullptr);
+	Call->SetMaterialFunction(FunctionInstance);
+	Material->GetEditorOnlyData()->EmissiveColor.Connect(0, Call);
+	Material->PostEditChange();
+	UMaterialInstanceConstant* Inherits = MakeInstance(Material, TEXT("MI_Inherits"));
+	UMaterialInstanceConstant* Overrides = MakeInstance(Material, TEXT("MI_Overrides"));
+	Select(Overrides, 1);
+
+	Do([=, this]() { TestTrue(TEXT("function instance editor opens"), Editors->OpenEditorForAsset(FunctionInstance)); });
+	Do([=]() { Edit(FunctionInstance, TEXT("Mode"), true, 3.0f); });
+	Do([=, this]()
+	{
+		Expect(TEXT("function instance"), FunctionInstance, TEXT("Mode"), true, 3.0f);
+		TestEqual(TEXT("selection of the function instance"), FindBranches(Material, 4), FString(TEXT("3")));
+		TestEqual(TEXT("an instance inherits it"), FindBranches(Inherits, 4), FString(TEXT("3")));
+		TestEqual(TEXT("an instance overrides it"), FindBranches(Overrides, 4), FString(TEXT("1")));
+		Edit(FunctionInstance, TEXT("Plain"), true, 0.5f);
+	});
+	Do([=, this]()
+	{
+		Expect(TEXT("engine parameter"), FunctionInstance, TEXT("Plain"), true, 0.5f);
+		Expect(TEXT("after a change next to it"), FunctionInstance, TEXT("Mode"), true, 3.0f);
+		TestEqual(TEXT("selection after a change next to it"), FindBranches(Material, 4), FString(TEXT("3")));
+		// The button Apply does the same.
+		UMaterialEditorInstanceConstant* Editor = FindEditor(FunctionInstance);
+		Editor->bIsFunctionInstanceDirty = true;
+		Editor->ApplySourceFunctionChanges();
+	});
+	Do([=, this]()
+	{
+		Expect(TEXT("after Apply"), FunctionInstance, TEXT("Mode"), true, 3.0f);
+		Edit(FunctionInstance, TEXT("Mode"), false, 3.0f);
+	});
+	Do([=, this]()
+	{
+		Expect(TEXT("override switched off"), FunctionInstance, TEXT("Mode"), false, 0.0f);
+		TestEqual(TEXT("no bits without an override"), FunctionInstance->StaticSwitchParameterValues.Num(), 0);
+		TestEqual(TEXT("selection without an override"), FindBranches(Material, 4), FString(TEXT("0")));
+		Edit(FunctionInstance, TEXT("Mode"), true, 2.0f);
+	});
+	Do([=, this]()
+	{
+		Expect(TEXT("override switched on again"), FunctionInstance, TEXT("Mode"), true, 2.0f);
+		TestEqual(TEXT("selection after switching the override on again"), FindBranches(Material, 4), FString(TEXT("2")));
+		// Rename the parameter in the function and update it the way the material editor's Apply does.
+		Switch->SetEditableName(TEXT("Style"));
+		UMaterialEditingLibrary::UpdateMaterialFunction(Function, nullptr);
+		Function->PostEditChange();
+	});
+	Do([=, this]()
+	{
+		Expect(TEXT("after a rename"), FunctionInstance, TEXT("Style"), true, 2.0f);
+		FMaterialParameterMetadata Stored;
+		TestFalse(TEXT("nothing is left under the old name"), FunctionInstance->GetParameterOverrideValue(EMaterialParameterType::Scalar, TEXT("Mode"), Stored));
+		TestEqual(TEXT("selection after a rename"), FindBranches(Material, 4), FString(TEXT("2")));
+		TestEqual(TEXT("override after a rename"), FindBranches(Overrides, 4), FString(TEXT("1")));
+		Editors->CloseAllEditorsForAsset(FunctionInstance);
+	});
+	return true;
+}
+
+/** The parameter is renamed while the function instance and the material that uses it are not loaded. */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FEnumStaticSwitchFunctionInstanceReloadTest, "EnumStaticSwitch.FunctionInstanceReload", TestFlags)
+bool FEnumStaticSwitchFunctionInstanceReloadTest::RunTest(const FString&)
+{
+	constexpr EObjectFlags Flags = RF_Public | RF_Standalone | RF_Transactional;
+	UMaterialFunction* Function = NewObject<UMaterialFunction>(MakePackage(TEXT("MF_Reload")), TEXT("MF_Reload"), Flags);
+	UMaterialExpressionEnumStaticSwitch* Switch = MakeSwitch(nullptr, Function, 4);
+	MakeNode<UMaterialExpressionFunctionOutput>(nullptr, Function)->A.Connect(0, Switch);
+	Function->PostEditChange();
+
+	TestTrue(TEXT("save the function"), SaveAsset(Function));
+
+	TArray<FString> Paths;
+	for (const bool bWithBits : { true, false })
+	{
+		UMaterialFunctionInstance* FunctionInstance = NewObject<UMaterialFunctionInstance>(MakePackage(TEXT("MFI_Reload")), TEXT("MFI_Reload"), Flags);
+		FunctionInstance->SetParent(Function);
+		TestFalse(TEXT("nothing to do without a value"), EnumStaticSwitch::UsesEnumStaticSwitch(*FunctionInstance));
+		FScalarParameterValue& Selection = FunctionInstance->ScalarParameterValues.AddDefaulted_GetRef();
+		Selection.ParameterInfo.Name = TEXT("Mode");
+		Selection.ParameterValue = 2.0f;
+		TestTrue(TEXT("a value without bits is noticed"), EnumStaticSwitch::UsesEnumStaticSwitch(*FunctionInstance));
+		TestTrue(TEXT("a value without bits is completed"), EnumStaticSwitch::SyncFunctionInstance(*FunctionInstance));
+		TestEqual(TEXT("bits"), FunctionInstance->StaticSwitchParameterValues.Num(), 4);
+		TestFalse(TEXT("nothing left to do"), EnumStaticSwitch::SyncFunctionInstance(*FunctionInstance));
+		if (!bWithBits)
+		{
+			FunctionInstance->StaticSwitchParameterValues.Empty();
+		}
+
+		UMaterial* Material = MakeMaterial(TEXT("M_Reload"));
+		UMaterialExpressionMaterialFunctionCall* Call = MakeNode<UMaterialExpressionMaterialFunctionCall>(Material, nullptr);
+		Call->SetMaterialFunction(FunctionInstance);
+		Material->GetEditorOnlyData()->EmissiveColor.Connect(0, Call);
+		Material->PostEditChange();
+		TestEqual(TEXT("selection"), FindBranches(Material, 4), FString(bWithBits ? TEXT("2") : TEXT("0")));
+
+		Paths.Add(Material->GetPathName());
+		TestTrue(TEXT("save"), SaveAsset(FunctionInstance) && SaveAsset(Material));
+		TestTrue(TEXT("unload"), UPackageTools::UnloadPackages({ Material->GetPackage(), FunctionInstance->GetPackage() }));
+		TestNull(TEXT("unloaded"), FindObject<UObject>(nullptr, *Paths.Last()));
+	}
+	Switch->SetEditableName(TEXT("Style"));
+	UMaterialEditingLibrary::UpdateMaterialFunction(Function, nullptr);
+	Function->PostEditChange();
+	TestTrue(TEXT("save after the rename"), SaveAsset(Function));
+
+	const uint64 StartFrame = GFrameCounter;
+	AddCommand(new FFunctionLatentCommand([this, StartFrame, Paths]()
+	{
+		if (GFrameCounter < StartFrame + 3)
+		{
+			return false;
+		}
+		for (const FString& Path : Paths)
+		{
+			TestNotNull(TEXT("loaded again"), LoadObject<UMaterial>(nullptr, *Path));
+		}
+		return true;
+	}));
+	AddCommand(new FWaitLatentCommand(0.2f));
+	AddCommand(new FFunctionLatentCommand([this, Paths]()
+	{
+		for (const FString& Path : Paths)
+		{
+			UMaterial* Loaded = FindObject<UMaterial>(nullptr, *Path);
+			if (!TestNotNull(TEXT("still loaded"), Loaded))
+			{
+				continue;
+			}
+			TestEqual(Path + TEXT(": selection after a rename"), FindBranches(Loaded, 4), FString(TEXT("2")));
+			float Value = 0.0f;
+			TestTrue(TEXT("new name resolves"), Loaded->GetScalarParameterValue(FHashedMaterialParameterInfo(TEXT("Style")), Value));
+			TestEqual(TEXT("dropdown after a rename"), Value, 2.0f);
+			TestEqual(TEXT("no errors"), GetErrors(Loaded), FString());
+		}
+		TestTrue(TEXT("clean up"), DeleteSavedAssets());
+		return true;
+	}));
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FEnumStaticSwitchNewTranslatorTest, "EnumStaticSwitch.NewMaterialTranslator", TestFlags)
 bool FEnumStaticSwitchNewTranslatorTest::RunTest(const FString&)
 {
@@ -732,8 +1520,7 @@ bool FEnumStaticSwitchNewTranslatorTest::RunTest(const FString&)
 	}
 
 	UMaterial* Material = MakeMaterial(TEXT("M_NewTranslator"));
-	Material->bEnableNewHLSLGeneratorOverridden = true;
-	Material->bEnableNewHLSLGenerator = true;
+	UseNewTranslator(*Material);
 	UMaterialExpressionEnumStaticSwitch* Switch = MakeSwitch(Material, nullptr, 4);
 	UMaterialEditingLibrary::ConnectMaterialProperty(Switch, TEXT(""), MP_EmissiveColor);
 	Material->PostEditChange();
