@@ -1,0 +1,19 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0.0",
+	"FriendlyName": "Enum Static Switch",
+	"Description": "A static switch with 2 to 16 named inputs for the material editor. Material instances show it as one dropdown, and only the selected input is compiled into the shader.",
+	"Category": "Materials",
+	"CreatedBy": "Excifroge",
+	"CreatedByURL": "https://github.com/excifroge",
+	"DocsURL": "https://github.com/excifroge/EnumStaticSwitch",
+	"SupportURL": "https://github.com/excifroge/EnumStaticSwitch/issues",
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"Installed": false,
+	"Modules": [
+		{ "Name": "EnumStaticSwitch", "Type": "UncookedOnly", "LoadingPhase": "PreDefault" },
+		{ "Name": "EnumStaticSwitchEditor", "Type": "Editor", "LoadingPhase": "Default" }
+	]
+}
